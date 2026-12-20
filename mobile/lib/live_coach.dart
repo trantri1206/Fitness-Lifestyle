@@ -134,6 +134,8 @@ class _Capture {
   final clock = Stopwatch();
   int sequence = 0;
   int lastSample = -100;
+  int lastSentTime = -1;
+  bool isFrontLens = false;
   bool stopped = false;
   bool ready = false;
 
@@ -410,18 +412,22 @@ class _LiveCoachPageState extends State<LiveCoachPage>
     _Capture capture,
     CameraDescription desc,
   ) async {
-    final formats = Platform.isIOS
-        ? const [ImageFormatGroup.bgra8888]
-        : const [ImageFormatGroup.nv21, ImageFormatGroup.yuv420];
+    final configs = Platform.isIOS
+        ? const [(ResolutionPreset.medium, ImageFormatGroup.bgra8888)]
+        : const [
+            (ResolutionPreset.medium, ImageFormatGroup.nv21),
+            (ResolutionPreset.medium, ImageFormatGroup.yuv420),
+            (ResolutionPreset.low, ImageFormatGroup.yuv420),
+          ];
 
     Object? lastError;
-    for (final format in formats) {
+    for (final (preset, format) in configs) {
       if (capture.stopped || !mounted) {
         throw const ApiException('Đã dừng mở camera.');
       }
       final controller = CameraController(
         desc,
-        ResolutionPreset.medium,
+        preset,
         enableAudio: false,
         imageFormatGroup: format,
       );
@@ -526,6 +532,7 @@ class _LiveCoachPageState extends State<LiveCoachPage>
       }
       setState(() => _status = _CameraStatus.initializing);
       final desc = await _selectCamera();
+      capture.isFrontLens = desc.lensDirection == CameraLensDirection.front;
       final rotation =
           InputImageRotationValue.fromRawValue(desc.sensorOrientation) ??
           InputImageRotation.rotation0deg;
@@ -641,9 +648,11 @@ class _LiveCoachPageState extends State<LiveCoachPage>
       }
       final frame = PoseFrame(width, height, joints);
       setState(() => _frame = frame);
+      final safeTime = time <= capture.lastSentTime ? capture.lastSentTime + 1 : time;
+      capture.lastSentTime = safeTime;
       final result = await widget.api.sendFrame(id, widget.account, {
         'sequence': capture.sequence++,
-        'timestampMs': time,
+        'timestampMs': safeTime,
         'width': width,
         'height': height,
         'points': joints.map(
@@ -873,6 +882,42 @@ class _LiveCoachPageState extends State<LiveCoachPage>
     );
   }
 
+  String _jointPairText(PoseFrame? frame, String a, String v, String c) {
+    if (frame == null) return '—';
+    final l = calcJointAngleDeg(frame.joints['left_$a'], frame.joints['left_$v'], frame.joints['left_$c']);
+    final r = calcJointAngleDeg(frame.joints['right_$a'], frame.joints['right_$v'], frame.joints['right_$c']);
+    if (l != null && r != null) return '${l.round()}° / ${r.round()}°';
+    if (l != null) return '${l.round()}°';
+    if (r != null) return '${r.round()}°';
+    return '—';
+  }
+
+  Widget _angleTile(String label, String value, bool highlight) => Container(
+    padding: const EdgeInsets.all(10),
+    decoration: BoxDecoration(
+      color: highlight ? const Color(0x1f3b82f6) : const Color(0xff07080d),
+      borderRadius: BorderRadius.circular(8),
+      border: Border.all(color: highlight ? const Color(0x523b82f6) : const Color(0x14eef0f5)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(color: Color(0xff7a8296), fontSize: 12)),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: TextStyle(
+            fontFamily: 'JetBrainsMono',
+            color: highlight ? const Color(0xff93c5fd) : const Color(0xffeef0f5),
+            fontSize: 14.5,
+            fontWeight: FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final frame = _frame,
@@ -886,19 +931,47 @@ class _LiveCoachPageState extends State<LiveCoachPage>
         camera.value.isInitialized &&
         !camera.value.hasError &&
         camera.value.previewSize != null;
+    final primary = widget.exercise.primaryJoint;
 
     return Scaffold(
       appBar: AppBar(title: Text('AI Coach · ${widget.exercise.name}')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text(
-            'Đặt điện thoại cố định, quay ngang thân người và giữ đủ cơ thể trong khung.',
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xff11141c),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0x14eef0f5)),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Đặt máy cố định và giữ đủ các khớp trong khung hình',
+                    style: TextStyle(color: Color(0xffa3a9b8), fontSize: 13),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  widget.exercise.angleGuide,
+                  style: const TextStyle(
+                    fontFamily: 'JetBrainsMono',
+                    color: Color(0xff4cc38a),
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           if (canPreview)
             ClipRRect(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(12),
               child: AspectRatio(
                 aspectRatio: frame == null
                     ? 1 / camera.value.aspectRatio
@@ -910,7 +983,12 @@ class _LiveCoachPageState extends State<LiveCoachPage>
                     if (frame != null)
                       IgnorePointer(
                         child: CustomPaint(
-                          painter: SkeletonPainter(frame, transparent: true),
+                          painter: SkeletonPainter(
+                            frame,
+                            transparent: true,
+                            mirrorX: _capture?.isFrontLens ?? false,
+                            primaryJoint: primary,
+                          ),
                         ),
                       ),
                   ],
@@ -920,25 +998,127 @@ class _LiveCoachPageState extends State<LiveCoachPage>
           else
             _buildCameraPlaceholder(context),
           const SizedBox(height: 12),
-          Text(
-            step?.phaseLabel ?? 'Chờ bắt đầu',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          Wrap(
-            spacing: 8,
+          Row(
             children: [
-              Chip(label: Text('${step?.completed ?? 0} rep')),
-              Chip(label: Text('${step?.formOk ?? 0} đạt luật')),
-              Chip(
-                label: Text(
-                  step?.angle == null
-                      ? 'Góc —'
-                      : '${step?.angle?.toStringAsFixed(1)}°',
+              Expanded(
+                child: Text(
+                  step?.phaseLabel ?? 'Chờ bắt đầu',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                step?.angle == null ? 'Góc —' : '${step?.angle?.toStringAsFixed(1)}°',
+                style: const TextStyle(
+                  fontFamily: 'JetBrainsMono',
+                  color: Color(0xff3b82f6),
+                  fontSize: 17,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: [FontFeature.tabularFigures()],
                 ),
               ),
             ],
           ),
-          if (hint != null) Text(hint),
+          const SizedBox(height: 8),
+          Builder(
+            builder: (context) {
+              final isTimeBased = widget.exercise.isTimeBased || (step?.isTimeBased ?? false);
+              final holdSec = step?.holdSeconds ?? 0;
+              final goodHoldSec = step?.goodHoldSeconds ?? 0;
+              final liveCal = widget.exercise.caloriesPerMin * (holdSec / 60.0);
+              final alerts = step?.repAlerts ?? const <RepAlert>[];
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (isTimeBased)
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        Chip(label: Text('Giữ ${holdSec.toStringAsFixed(1)}s')),
+                        Chip(label: Text('Chuẩn trục ${goodHoldSec.toStringAsFixed(1)}s')),
+                        Chip(label: Text('${liveCal.toStringAsFixed(1)} kcal')),
+                      ],
+                    )
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        Chip(label: Text('${step?.completed ?? 0} rep')),
+                        Chip(label: Text('${step?.formOk ?? 0} đạt chuẩn')),
+                        Chip(label: Text('${alerts.length} rep cần chỉnh')),
+                      ],
+                    ),
+                  if (!isTimeBased && alerts.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0x22e5484d),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0x80e5484d)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Cảnh báo tư thế (${alerts.length} rep chưa chuẩn: ${alerts.map((a) => '#${a.repNumber}').join(', ')})',
+                            style: const TextStyle(
+                              fontFamily: 'SpaceGrotesk',
+                              color: Color(0xffffb4b6),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          for (final a in alerts.reversed.take(5))
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0x3de5484d),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      'Rep #${a.repNumber}',
+                                      style: const TextStyle(
+                                        fontFamily: 'JetBrainsMono',
+                                        color: Color(0xffff9ea1),
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      a.message.replaceFirst(RegExp(r'^Rep #\d+ chưa chuẩn:\s*'), ''),
+                                      style: const TextStyle(color: Color(0xffe2e8f0), fontSize: 12, height: 1.35),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+          if (hint != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(hint, style: const TextStyle(color: Color(0xffa3a9b8))),
+            ),
           if (_error != null)
             Padding(
               padding: const EdgeInsets.only(top: 6),
@@ -947,7 +1127,7 @@ class _LiveCoachPageState extends State<LiveCoachPage>
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           _buildControls(),
           if (_busy)
             const Padding(
@@ -955,13 +1135,35 @@ class _LiveCoachPageState extends State<LiveCoachPage>
               child: LinearProgressIndicator(),
             ),
           if (saved != null) ...[
-            const SizedBox(height: 8),
-            const Text('Đã lưu vào lịch sử tập.'),
+            const SizedBox(height: 12),
+            Text(
+              saved.feedbackSummary ??
+                  (saved.result.isTimeBased
+                      ? 'Đã lưu phiên giữ ${saved.durationSeconds.toStringAsFixed(1)}s · ${saved.caloriesBurned.toStringAsFixed(1)} kcal'
+                      : 'Đã lưu phiên tập vào lịch sử'),
+              style: const TextStyle(color: Color(0xff4cc38a)),
+            ),
+            const SizedBox(height: 6),
             OutlinedButton(
               onPressed: () => widget.onShare(context, saved.analysisId),
-              child: const Text('Chia sẻ kết quả'),
+              child: const Text('Chia sẻ lên Cộng đồng'),
             ),
           ],
+          const SizedBox(height: 14),
+          GridView.count(
+            crossAxisCount: 2,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 2.35,
+            children: [
+              _angleTile('Khuỷu tay', _jointPairText(frame, 'shoulder', 'elbow', 'wrist'), primary == 'elbow'),
+              _angleTile('Khớp vai', _jointPairText(frame, 'hip', 'shoulder', 'elbow'), primary == 'shoulder'),
+              _angleTile('Khớp hông', _jointPairText(frame, 'shoulder', 'hip', 'knee'), primary == 'hip'),
+              _angleTile('Đầu gối', _jointPairText(frame, 'hip', 'knee', 'ankle'), primary == 'knee'),
+            ],
+          ),
         ],
       ),
     );

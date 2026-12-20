@@ -75,6 +75,17 @@ try {
                 & $adb -s $Device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 1; done'
                 & $adb -s $Device shell input keyevent KEYCODE_WAKEUP
                 & $adb -s $Device shell wm dismiss-keyguard
+                # Dọn cache tạm và gỡ bản debug cũ khi máy ảo còn ít dung lượng (< 800 MB) để tránh lỗi INSTALL_FAILED_INSUFFICIENT_STORAGE
+                & $adb -s $Device shell pm trim-caches 4096M 2>$null | Out-Null
+                & $adb -s $Device shell 'rm -rf /data/local/tmp/*' 2>$null | Out-Null
+                $dfOut = & $adb -s $Device shell df -k /data 2>$null | Select-Object -Last 1
+                if ($dfOut -match '^\S+\s+\d+\s+\d+\s+(\d+)\s+') {
+                    $availKb = [long]$Matches[1]
+                    if ($availKb -lt 819200) {
+                        Write-Host "Emulator /data low ($([math]::Round($availKb/1024,0)) MB free) - freeing old debug install..." -ForegroundColor Yellow
+                        & $adb -s $Device uninstall vn.fitness.fitness_lifestyle 2>$null | Out-Null
+                    }
+                }
             }
         }
     }
